@@ -17,6 +17,7 @@
 #define LOG_TAG "Parcel"
 //#define LOG_NDEBUG 0
 
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -78,9 +79,11 @@ static size_t pad_size(size_t s) {
 
 namespace android {
 
-static pthread_mutex_t gParcelGlobalAllocSizeLock = PTHREAD_MUTEX_INITIALIZER;
-static size_t gParcelGlobalAllocSize = 0;
-static size_t gParcelGlobalAllocCount = 0;
+// Global parcel allocation stats are only consumed by dumpsys/debugging. Keep
+// them in lock-free atomics so every parcel grow/free does not serialize on a
+// mutex -- binder calls are highly concurrent across threads.
+static std::atomic<size_t> gParcelGlobalAllocSize(0);
+static std::atomic<size_t> gParcelGlobalAllocCount(0);
 
 static size_t gMaxFds = 0;
 
@@ -362,17 +365,11 @@ Parcel::~Parcel()
 }
 
 size_t Parcel::getGlobalAllocSize() {
-    pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-    size_t size = gParcelGlobalAllocSize;
-    pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
-    return size;
+    return gParcelGlobalAllocSize.load(std::memory_order_relaxed);
 }
 
 size_t Parcel::getGlobalAllocCount() {
-    pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-    size_t count = gParcelGlobalAllocCount;
-    pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
-    return count;
+    return gParcelGlobalAllocCount.load(std::memory_order_relaxed);
 }
 
 const uint8_t* Parcel::data() const
@@ -2705,16 +2702,19 @@ void Parcel::freeDataNoInit()
         releaseObjects();
         if (mData) {
             LOG_ALLOC("Parcel %p: freeing with %zu capacity", this, mDataCapacity);
-            pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-            if (mDataCapacity <= gParcelGlobalAllocSize) {
-              gParcelGlobalAllocSize = gParcelGlobalAllocSize - mDataCapacity;
-            } else {
-              gParcelGlobalAllocSize = 0;
+            size_t allocSize = gParcelGlobalAllocSize.load(std::memory_order_relaxed);
+            while (true) {
+                const size_t updated = (mDataCapacity <= allocSize)
+                        ? allocSize - mDataCapacity : 0;
+                if (gParcelGlobalAllocSize.compare_exchange_weak(
+                        allocSize, updated, std::memory_order_relaxed)) {
+                    break;
+                }
             }
-            if (gParcelGlobalAllocCount > 0) {
-              gParcelGlobalAllocCount--;
+            size_t allocCount = gParcelGlobalAllocCount.load(std::memory_order_relaxed);
+            while (allocCount > 0 && !gParcelGlobalAllocCount.compare_exchange_weak(
+                    allocCount, allocCount - 1, std::memory_order_relaxed)) {
             }
-            pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
             free(mData);
         }
         if (mObjects) free(mObjects);
@@ -2768,13 +2768,11 @@ status_t Parcel::restartWrite(size_t desired)
 
     if (data) {
         LOG_ALLOC("Parcel %p: restart from %zu to %zu capacity", this, mDataCapacity, desired);
-        pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-        gParcelGlobalAllocSize += desired;
-        gParcelGlobalAllocSize -= mDataCapacity;
+        gParcelGlobalAllocSize.fetch_add(desired, std::memory_order_relaxed);
+        gParcelGlobalAllocSize.fetch_sub(mDataCapacity, std::memory_order_relaxed);
         if (!mData) {
-            gParcelGlobalAllocCount++;
+            gParcelGlobalAllocCount.fetch_add(1, std::memory_order_relaxed);
         }
-        pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
         mData = data;
         mDataCapacity = desired;
     }
@@ -2873,10 +2871,8 @@ status_t Parcel::continueWrite(size_t desired)
         mOwner = nullptr;
 
         LOG_ALLOC("Parcel %p: taking ownership of %zu capacity", this, desired);
-        pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-        gParcelGlobalAllocSize += desired;
-        gParcelGlobalAllocCount++;
-        pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
+        gParcelGlobalAllocSize.fetch_add(desired, std::memory_order_relaxed);
+        gParcelGlobalAllocCount.fetch_add(1, std::memory_order_relaxed);
 
         mData = data;
         mObjects = objects;
@@ -2924,10 +2920,8 @@ status_t Parcel::continueWrite(size_t desired)
             if (data) {
                 LOG_ALLOC("Parcel %p: continue from %zu to %zu capacity", this, mDataCapacity,
                         desired);
-                pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-                gParcelGlobalAllocSize += desired;
-                gParcelGlobalAllocSize -= mDataCapacity;
-                pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
+                gParcelGlobalAllocSize.fetch_add(desired, std::memory_order_relaxed);
+                gParcelGlobalAllocSize.fetch_sub(mDataCapacity, std::memory_order_relaxed);
                 mData = data;
                 mDataCapacity = desired;
             } else {
@@ -2961,10 +2955,8 @@ status_t Parcel::continueWrite(size_t desired)
         }
 
         LOG_ALLOC("Parcel %p: allocating with %zu capacity", this, desired);
-        pthread_mutex_lock(&gParcelGlobalAllocSizeLock);
-        gParcelGlobalAllocSize += desired;
-        gParcelGlobalAllocCount++;
-        pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
+        gParcelGlobalAllocSize.fetch_add(desired, std::memory_order_relaxed);
+        gParcelGlobalAllocCount.fetch_add(1, std::memory_order_relaxed);
 
         mData = data;
         mDataSize = mDataPos = 0;
